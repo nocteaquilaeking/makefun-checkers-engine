@@ -57,15 +57,17 @@ def _jc(cur, caps, occ, king, frm, path, out, en, fwd, last):
         if (king or dr == fwd) and (en >> mid) & 1 and not (occ >> land) & 1:
             moved = True
             if not king and land in last:
-                out.append((frm, land, caps | (1 << mid), path + (land,)))
+                out.append((frm, land, caps | (1 << mid),
+                            path + (land,) if path is not None else ()))
             else:
                 _jc(land, caps | (1 << mid), occ & ~(1 << mid), king,
-                    frm, path + (land,), out, en & ~(1 << mid), fwd, last)
+                    frm, path + (land,) if path is not None else None,
+                    out, en & ~(1 << mid), fwd, last)
     if not moved and caps:
-        out.append((frm, cur, caps, path))
+        out.append((frm, cur, caps, path if path is not None else ()))
 
 
-def gen(bm, bk, wm, wk, t):
+def gen(bm, bk, wm, wk, t, paths=False):
     """All legal moves for side t as (frm, to, caps, path); captures compulsory."""
     if t == 0:
         om, ok, em, ek, fwd, last = bm, bk, wm, wk, 1, (28, 29, 30, 31)
@@ -79,7 +81,8 @@ def gen(bm, bk, wm, wk, t):
         l = p & -p
         i = l.bit_length() - 1
         p ^= l
-        _jc(i, 0, occ & ~l, (ok >> i) & 1, i, (i,), out, en, fwd, last)
+        _jc(i, 0, occ & ~l, (ok >> i) & 1, i, (i,) if paths else None,
+            out, en, fwd, last)
     if out:
         return out
     p = om | ok
@@ -90,7 +93,7 @@ def gen(bm, bk, wm, wk, t):
         k = (ok >> i) & 1
         for to, dr in STP[i]:
             if (k or dr == fwd) and not (occ >> to) & 1:
-                out.append((i, to, 0, (i, to)))
+                out.append((i, to, 0, (i, to) if paths else ()))
     return out
 
 
@@ -140,23 +143,48 @@ def ev(bm, bk, wm, wk):
         i = l.bit_length() - 1
         b ^= l
         s -= 300 + PK[31 - i]
+    if (bm | bk | wm | wk).bit_count() <= 6:
+        # Endgame mop-up: the side a man up drives its kings at the enemy.
+        mat = 100 * (bm.bit_count() - wm.bit_count()) + \
+            300 * (bk.bit_count() - wk.bit_count())
+        if mat >= 100 or mat <= -100:
+            kb = bk if mat > 0 else wk
+            ep = (wm | wk) if mat > 0 else (bm | bk)
+            while kb:
+                l = kb & -kb
+                i = l.bit_length() - 1
+                kb ^= l
+                dm = 14
+                e = ep
+                while e:
+                    n = e & -e
+                    j = n.bit_length() - 1
+                    e ^= n
+                    dd = abs(RK[i] - RK[j]) + abs(FL[i] - FL[j])
+                    if dd < dm:
+                        dm = dd
+                s += (14 - dm) * 4 * (1 if mat > 0 else -1)
     return s
 
 
 N = [0]          # nodes searched for the current move
-BUD = 30000      # fixed node budget per move (deterministic)
+BUD = 40000      # fixed node budget per move (deterministic)
 TT = {}          # (packed position) -> (depth, value, flag, best move)
+KILL = {}        # remaining depth -> [killer move, killer move]
 
 
 class _Abort(Exception):
     pass
 
 
-def _order(ms, tt):
-    if tt:
-        ms.sort(key=lambda m: (m != tt, -m[2].bit_count()))
-    else:
-        ms.sort(key=lambda m: -m[2].bit_count())
+def _order(ms, tt, kl=None):
+    def k(m):
+        if tt is not None and m == tt:
+            return (0, 0)
+        if kl and m in kl:
+            return (1, 0)
+        return (2, -m[2].bit_count())
+    ms.sort(key=k)
     return ms
 
 
@@ -167,7 +195,7 @@ def sr(bm, bk, wm, wk, t, d, a, b, ply, nc):
         raise _Abort
     if nc >= 40 or ply >= 400:
         return 0
-    key = bm | (bk << 32) | (wm << 64) | (wk << 96) | (t << 128)
+    key = bm | (bk << 32) | (wm << 64) | (wk << 96) | (t << 128) | (nc << 129)
     e = TT.get(key)
     ttm = None
     if e and e[0] >= d:
@@ -186,17 +214,31 @@ def sr(bm, bk, wm, wk, t, d, a, b, ply, nc):
     if d <= 0:
         return qs(bm, bk, wm, wk, t, a, b, ply, nc, 0)
     ao = a
-    _order(ms, ttm)
+    kl = KILL.get(d)
+    _order(ms, ttm, kl)
     best = -MATE
     bm_m = ms[0]
-    for m in ms:
-        v = -sr(*do(bm, bk, wm, wk, t, m), 1 - t, d - 1, -b, -a,
-                ply + 1, 0 if m[2] else nc + 1)
+    for j, m in enumerate(ms):
+        nb = do(bm, bk, wm, wk, t, m)
+        if j == 0:
+            v = -sr(*nb, 1 - t, d - 1, -b, -a,
+                    ply + 1, 0 if m[2] else nc + 1)
+        else:
+            v = -sr(*nb, 1 - t, d - 1, -a - 1, -a,
+                    ply + 1, 0 if m[2] else nc + 1)
+            if a < v < b:
+                v = -sr(*nb, 1 - t, d - 1, -b, -a,
+                        ply + 1, 0 if m[2] else nc + 1)
         if v > best:
             best, bm_m = v, m
         if v > a:
             a = v
         if a >= b:
+            if not m[2]:
+                kl = KILL.setdefault(d, [None, None])
+                if m != kl[0]:
+                    kl[1] = kl[0]
+                    kl[0] = m
             break
     fl = 2 if best <= ao else (1 if best >= b else 0)
     TT[key] = (d, best, fl, bm_m)
@@ -239,7 +281,7 @@ def qs(bm, bk, wm, wk, t, a, b, ply, nc, qd):
 
 def best(bm, bk, wm, wk, t, nc, ply):
     """Iterative deepening to the fixed node budget; last completed depth wins."""
-    ms = gen(bm, bk, wm, wk, t)
+    ms = gen(bm, bk, wm, wk, t, paths=True)
     if len(ms) == 1:
         return ms[0]
     pick = ms[0]
