@@ -168,7 +168,7 @@ def ev(bm, bk, wm, wk):
 
 
 N = [0]          # nodes searched for the current move
-BUD = 40000      # fixed node budget per move (deterministic)
+BUD = 30000      # fixed node budget per move (deterministic)
 TT = {}          # (packed position) -> (depth, value, flag, best move)
 KILL = {}        # remaining depth -> [killer move, killer move]
 
